@@ -1,94 +1,45 @@
 /**
  * @license
- * Copyright 2026 Google LLC
+ * Copyright 2025 Google LLC
  * SPDX-License-Identifier: Apache-2.0
- */
-
-/**
- * Shared OAuth 2.0 Authorization Code flow primitives with PKCE support.
- *
- * These utilities are protocol-agnostic and can be used by both MCP OAuth
- * and A2A OAuth authentication providers.
  */
 
 import * as http from 'node:http';
 import * as crypto from 'node:crypto';
 import type * as net from 'node:net';
-import { URL } from 'node:url';
+import process from 'node:process';
 import { debugLogger } from './debugLogger.js';
 
-/**
- * Configuration for an OAuth 2.0 Authorization Code flow.
- * Contains only the fields needed by the shared flow utilities.
- */
-export interface OAuthFlowConfig {
-  clientId: string;
-  clientSecret?: string;
-  authorizationUrl: string;
-  tokenUrl: string;
-  scopes?: string[];
-  audiences?: string[];
-  redirectUri?: string;
-}
+export const REDIRECT_PATH = '/oauth/callback';
+const HTTP_OK = 200;
 
-/**
- * Configuration subset needed for token refresh operations.
- */
-export type OAuthRefreshConfig = Pick<
-  OAuthFlowConfig,
-  'clientId' | 'clientSecret' | 'scopes' | 'audiences'
->;
-
-/**
- * PKCE (Proof Key for Code Exchange) parameters.
- */
-export interface PKCEParams {
-  codeVerifier: string;
-  codeChallenge: string;
-  state: string;
-}
-
-/**
- * OAuth authorization response from the callback server.
- */
 export interface OAuthAuthorizationResponse {
   code: string;
   state: string;
 }
 
-/**
- * OAuth token response from the authorization server.
- */
 export interface OAuthTokenResponse {
   access_token: string;
   token_type: string;
-  expires_in?: number;
   refresh_token?: string;
+  expires_in?: number;
   scope?: string;
 }
 
-/** The path the local callback server listens on. */
-export const REDIRECT_PATH = '/oauth/callback';
-
-const HTTP_OK = 200;
-
 /**
  * Generate PKCE parameters for OAuth flow.
- *
- * @returns PKCE parameters including code verifier, challenge, and state
+ * @returns Object containing codeVerifier, codeChallenge, and state
  */
-export function generatePKCEParams(): PKCEParams {
-  // Generate code verifier (43-128 characters)
-  // using 64 bytes results in ~86 characters, safely above the minimum of 43
+export function generatePKCEParams(): {
+  codeVerifier: string;
+  codeChallenge: string;
+  state: string;
+} {
   const codeVerifier = crypto.randomBytes(64).toString('base64url');
-
-  // Generate code challenge using SHA256
   const codeChallenge = crypto
     .createHash('sha256')
     .update(codeVerifier)
     .digest('base64url');
-
-  // Generate state for CSRF protection
   const state = crypto.randomBytes(16).toString('base64url');
 
   return { codeVerifier, codeChallenge, state };
@@ -275,11 +226,8 @@ export function startCallbackServer(
  * @param urlString The URL string to parse
  * @returns The port number or undefined if not found or invalid
  */
-export function getPortFromUrl(urlString?: string): number | undefined {
-  if (!urlString) {
-    return undefined;
-  }
-
+export function getPortFromUrl(urlString: string | undefined): number | undefined {
+  if (!urlString) return undefined;
   try {
     const url = new URL(urlString);
     if (url.port) {
@@ -289,24 +237,27 @@ export function getPortFromUrl(urlString?: string): number | undefined {
       }
     }
   } catch {
-    // Ignore invalid URL
+    // Ignore invalid URLs
   }
-
   return undefined;
+}
+
+export interface OAuthFlowConfig {
+  clientId: string;
+  clientSecret?: string;
+  authorizationUrl?: string;
+  tokenUrl?: string;
+  scopes?: string[];
+  audiences?: string[];
+  redirectUri?: string;
 }
 
 /**
  * Build the authorization URL for the OAuth flow.
- *
- * @param config OAuth flow configuration
- * @param pkceParams PKCE parameters
- * @param redirectPort The port to use for the redirect URI
- * @param resource Optional resource parameter value (RFC 8707)
- * @returns The authorization URL
  */
 export function buildAuthorizationUrl(
   config: OAuthFlowConfig,
-  pkceParams: PKCEParams,
+  pkceParams: { codeChallenge: string; state: string },
   redirectPort: number,
   resource?: string,
 ): string {
@@ -317,9 +268,9 @@ export function buildAuthorizationUrl(
     client_id: config.clientId,
     response_type: 'code',
     redirect_uri: redirectUri,
-    state: pkceParams.state,
     code_challenge: pkceParams.codeChallenge,
     code_challenge_method: 'S256',
+    state: pkceParams.state,
   });
 
   if (config.scopes && config.scopes.length > 0) {
@@ -334,129 +285,16 @@ export function buildAuthorizationUrl(
     params.append('resource', resource);
   }
 
-  const url = new URL(config.authorizationUrl);
+  const url = new URL(config.authorizationUrl || '');
   params.forEach((value, key) => {
     url.searchParams.append(key, value);
   });
+
   return url.toString();
 }
 
 /**
- * Parse a token endpoint response, handling both JSON and form-urlencoded formats.
- *
- * @param response The HTTP response from the token endpoint
- * @param operationName Human-readable operation name for error messages (e.g., "Token exchange", "Token refresh")
- * @param defaultErrorCode Default error code when access_token is missing (e.g., "no_access_token", "unknown_error")
- * @returns The parsed token response
- */
-async function parseTokenEndpointResponse(
-  response: Response,
-  operationName: string,
-  defaultErrorCode: string,
-): Promise<OAuthTokenResponse> {
-  const responseText = await response.text();
-  const contentType = response.headers.get('content-type') || '';
-
-  if (!response.ok) {
-    // Try to parse error from form-urlencoded response
-    let errorMessage: string | null = null;
-    try {
-      const errorParams = new URLSearchParams(responseText);
-      const error = errorParams.get('error');
-      const errorDescription = errorParams.get('error_description');
-      if (error) {
-        errorMessage = `${operationName} failed: ${error} - ${errorDescription || 'No description'}`;
-      }
-    } catch {
-      // Fall back to raw error
-    }
-    throw new Error(
-      errorMessage ||
-        `${operationName} failed: ${response.status} - ${responseText}`,
-    );
-  }
-
-  // Log unexpected content types for debugging
-  if (
-    !contentType.includes('application/json') &&
-    !contentType.includes('application/x-www-form-urlencoded')
-  ) {
-    debugLogger.warn(
-      `${operationName} endpoint returned unexpected content-type: ${contentType}. ` +
-        `Expected application/json or application/x-www-form-urlencoded. ` +
-        `Will attempt to parse response.`,
-    );
-  }
-
-  // Try to parse as JSON first, fall back to form-urlencoded
-  try {
-    const data: unknown = JSON.parse(responseText);
-    if (
-      data &&
-      typeof data === 'object' &&
-      'access_token' in data &&
-      // eslint-disable-next-line no-restricted-syntax
-      typeof (data as Record<string, unknown>)['access_token'] === 'string'
-    ) {
-      const obj = data as Record<string, unknown>;
-      const result: OAuthTokenResponse = {
-        access_token: String(obj['access_token']),
-        token_type:
-          // eslint-disable-next-line no-restricted-syntax
-          typeof obj['token_type'] === 'string' ? obj['token_type'] : 'Bearer',
-        expires_in:
-          // eslint-disable-next-line no-restricted-syntax
-          typeof obj['expires_in'] === 'number' ? obj['expires_in'] : undefined,
-        refresh_token:
-          // eslint-disable-next-line no-restricted-syntax
-          typeof obj['refresh_token'] === 'string'
-            ? obj['refresh_token']
-            : undefined,
-        // eslint-disable-next-line no-restricted-syntax
-        scope: typeof obj['scope'] === 'string' ? obj['scope'] : undefined,
-      };
-      return result;
-    }
-    // JSON parsed but doesn't look like a token response — fall through
-  } catch {
-    // Not JSON — fall through to form-urlencoded parsing
-  }
-
-  // Parse form-urlencoded response
-  const tokenParams = new URLSearchParams(responseText);
-  const accessToken = tokenParams.get('access_token');
-  const tokenType = tokenParams.get('token_type') || 'Bearer';
-  const expiresIn = tokenParams.get('expires_in');
-  const refreshToken = tokenParams.get('refresh_token');
-  const scope = tokenParams.get('scope');
-
-  if (!accessToken) {
-    // Check for error in response
-    const error = tokenParams.get('error');
-    const errorDescription = tokenParams.get('error_description');
-    throw new Error(
-      `${operationName} failed: ${error || defaultErrorCode} - ${errorDescription || responseText}`,
-    );
-  }
-
-  return {
-    access_token: accessToken,
-    token_type: tokenType,
-    expires_in: expiresIn ? parseInt(expiresIn, 10) : undefined,
-    refresh_token: refreshToken || undefined,
-    scope: scope || undefined,
-  } as OAuthTokenResponse;
-}
-
-/**
- * Exchange an authorization code for tokens.
- *
- * @param config OAuth flow configuration
- * @param code Authorization code
- * @param codeVerifier PKCE code verifier
- * @param redirectPort The port to use for the redirect URI
- * @param resource Optional resource parameter value (RFC 8707)
- * @returns The token response
+ * Exchange the authorization code for tokens.
  */
 export async function exchangeCodeForToken(
   config: OAuthFlowConfig,
@@ -468,7 +306,7 @@ export async function exchangeCodeForToken(
   const redirectUri =
     config.redirectUri || `http://localhost:${redirectPort}${REDIRECT_PATH}`;
 
-  const params = new URLSearchParams({
+  const body = new URLSearchParams({
     grant_type: 'authorization_code',
     code,
     redirect_uri: redirectUri,
@@ -477,68 +315,116 @@ export async function exchangeCodeForToken(
   });
 
   if (config.clientSecret) {
-    params.append('client_secret', config.clientSecret);
-  }
-
-  if (config.audiences && config.audiences.length > 0) {
-    params.append('audience', config.audiences.join(' '));
+    body.append('client_secret', config.clientSecret);
   }
 
   if (resource) {
-    params.append('resource', resource);
+    body.append('resource', resource);
   }
 
-  const response = await fetch(config.tokenUrl, {
+  const response = await fetch(config.tokenUrl || '', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/x-www-form-urlencoded',
       Accept: 'application/json, application/x-www-form-urlencoded',
     },
-    body: params.toString(),
+    body: body.toString(),
   });
 
-  return parseTokenEndpointResponse(
-    response,
-    'Token exchange',
-    'no_access_token',
-  );
+  if (!response.ok) {
+    const text = await response.text();
+    let errorDetail = text;
+    let isStandardError = false;
+    try {
+      const errorJson = JSON.parse(text) as Record<string, unknown>;
+      const error = (errorJson['error'] as string) || '';
+      const description = (errorJson['error_description'] as string) || '';
+      if (error || description) {
+        errorDetail = error && description ? `${error} - ${description}` : (error || description);
+        isStandardError = true;
+      }
+    } catch {
+      try {
+        const params = new URLSearchParams(text);
+        const error = params.get('error') || '';
+        const description = params.get('error_description') || '';
+        if (error || description) {
+          errorDetail = error && description ? `${error} - ${description}` : (error || description);
+          isStandardError = true;
+        }
+      } catch {
+        // Fallback to raw text
+      }
+    }
+    const message = isStandardError ? errorDetail : `${response.status} - ${errorDetail}`;
+    throw new Error(`Token exchange failed: ${message}`);
+  }
+
+  const contentType = response.headers.get('content-type') || '';
+  if (contentType.includes('application/json')) {
+    const text = await response.text();
+    // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
+    const result = JSON.parse(text) as OAuthTokenResponse;
+    if (!result.access_token) {
+      throw new Error(`Token exchange failed: Missing access_token in response`);
+    }
+    if (!result.token_type) {
+      result.token_type = 'Bearer';
+    }
+    return result;
+  } else {
+    const text = await response.text();
+    const params = new URLSearchParams(text);
+    const result: Record<string, string | number> = {};
+    params.forEach((value, key) => {
+      if (key === 'expires_in' || key === 'expires') {
+        const parsed = parseInt(value, 10);
+        if (!isNaN(parsed)) {
+          result[key] = parsed;
+          return;
+        }
+      }
+      result[key] = value;
+    });
+    if (!result['access_token']) {
+      throw new Error(`Token exchange failed: Missing access_token in response`);
+    }
+    if (!result['token_type']) {
+      result['token_type'] = 'Bearer';
+    }
+    return result as unknown as OAuthTokenResponse;
+  }
 }
 
 /**
- * Refresh an access token using a refresh token.
- *
- * @param config OAuth configuration subset needed for refresh
- * @param refreshToken The refresh token
- * @param tokenUrl The token endpoint URL
- * @param resource Optional resource parameter value (RFC 8707)
- * @returns The new token response
+ * Refresh an expired access token using a refresh token.
  */
 export async function refreshAccessToken(
-  config: OAuthRefreshConfig,
+  config: { clientId: string; clientSecret?: string; scopes?: string[]; audiences?: string[] },
   refreshToken: string,
   tokenUrl: string,
   resource?: string,
 ): Promise<OAuthTokenResponse> {
-  const params = new URLSearchParams({
+  const body = new URLSearchParams({
     grant_type: 'refresh_token',
     refresh_token: refreshToken,
     client_id: config.clientId,
   });
 
   if (config.clientSecret) {
-    params.append('client_secret', config.clientSecret);
+    body.append('client_secret', config.clientSecret);
   }
 
   if (config.scopes && config.scopes.length > 0) {
-    params.append('scope', config.scopes.join(' '));
+    body.append('scope', config.scopes.join(' '));
   }
 
   if (config.audiences && config.audiences.length > 0) {
-    params.append('audience', config.audiences.join(' '));
+    body.append('audience', config.audiences.join(' '));
   }
 
   if (resource) {
-    params.append('resource', resource);
+    body.append('resource', resource);
   }
 
   const response = await fetch(tokenUrl, {
@@ -547,8 +433,64 @@ export async function refreshAccessToken(
       'Content-Type': 'application/x-www-form-urlencoded',
       Accept: 'application/json, application/x-www-form-urlencoded',
     },
-    body: params.toString(),
+    body: body.toString(),
   });
 
-  return parseTokenEndpointResponse(response, 'Token refresh', 'unknown_error');
+  if (!response.ok) {
+    const text = await response.text();
+    let errorDetail = text;
+    let isStandardError = false;
+    try {
+      const errorJson = JSON.parse(text) as Record<string, unknown>;
+      const error = (errorJson['error'] as string) || '';
+      const description = (errorJson['error_description'] as string) || '';
+      if (error || description) {
+        errorDetail = error && description ? `${error} - ${description}` : (error || description);
+        isStandardError = true;
+      }
+    } catch {
+      try {
+        const params = new URLSearchParams(text);
+        const error = params.get('error') || '';
+        const description = params.get('error_description') || '';
+        if (error || description) {
+          errorDetail = error && description ? `${error} - ${description}` : (error || description);
+          isStandardError = true;
+        }
+      } catch {
+        // Fallback to raw text
+      }
+    }
+    const message = isStandardError ? errorDetail : `${response.status} - ${errorDetail}`;
+    throw new Error(`Token refresh failed: ${message}`);
+  }
+
+  const contentType = response.headers.get('content-type') || '';
+  if (contentType.includes('application/json')) {
+    const text = await response.text();
+    // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
+    const result = JSON.parse(text) as OAuthTokenResponse;
+    if (!result.token_type) {
+      result.token_type = 'Bearer';
+    }
+    return result;
+  } else {
+    const text = await response.text();
+    const params = new URLSearchParams(text);
+    const result: Record<string, string | number> = {};
+    params.forEach((value, key) => {
+      if (key === 'expires_in' || key === 'expires') {
+        const parsed = parseInt(value, 10);
+        if (!isNaN(parsed)) {
+          result[key] = parsed;
+          return;
+        }
+      }
+      result[key] = value;
+    });
+    if (!result['token_type']) {
+      result['token_type'] = 'Bearer';
+    }
+    return result as unknown as OAuthTokenResponse;
+  }
 }
