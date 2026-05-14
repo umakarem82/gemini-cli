@@ -89,17 +89,11 @@ export async function exportHistoryToFile(
 
   let content: string;
   if (extension === '.json') {
-    // In Stage 1, we still save the raw history if provided, for backward compatibility
-    // with existing parsers, but we also include messages and trajectories.
-    if (trajectories && Object.keys(trajectories).length > 0) {
-      content = JSON.stringify(
-        { history: providedHistory, messages, trajectories },
-        null,
-        2,
-      );
-    } else {
-      content = JSON.stringify(providedHistory ?? messages, null, 2);
-    }
+    content = JSON.stringify(
+      { version: '2.0', messages, trajectories },
+      null,
+      2,
+    );
   } else if (extension === '.md') {
     const history = providedHistory ?? reconstructHistory(messages);
     content = serializeHistoryToMarkdown(history);
